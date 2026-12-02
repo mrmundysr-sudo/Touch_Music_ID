@@ -1,0 +1,73 @@
+name: Moviebox
+options:
+  bundleIdPrefix: com.mundymorning
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+packages:
+  VLCKit:
+    url: https://github.com/videolan/vlckit.git
+    revision: e596c1935260207d8e5d5c5ff91989576d2381dc
+targets:
+  Moviebox:
+    type: application
+    platform: iOS
+    sources:
+      - path: Moviebox
+    dependencies:
+      - package: VLCKit
+      - framework: Native.xcframework
+        embed: false
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: libresolv.tbd
+      - sdk: libiconv.tbd
+      - sdk: libc++.tbd
+      - sdk: libz.tbd
+    info:
+      path: Moviebox/Info.plist
+      properties:
+        CFBundleDisplayName: Touch Moviebox
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UIBackgroundModes: [audio]
+        NSLocalNetworkUsageDescription: Touch Moviebox finds and controls your Roku on your home Wi-Fi to cast the videos you choose.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        LSApplicationQueriesSchemes: [vlc-x-callback]
+        LSSupportsOpeningDocumentsInPlace: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mundymorning.moviebox
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: Moviebox/MovieboxBridge.h
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_BITCODE: NO
+        OTHER_LDFLAGS: "$(inherited) -ObjC"
+  MovieboxTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [MovieboxTests]
+    dependencies:
+      - target: Moviebox
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mundymorning.moviebox.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+schemes:
+  Moviebox:
+    build:
+      targets:
+        Moviebox: all
+        MovieboxTests: [test]
+    test:
+      targets: [MovieboxTests]
+      gatherCoverageData: true

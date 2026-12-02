@@ -1,0 +1,6 @@
+native/target/
+Native.xcframework/
+Moviebox.xcodeproj/
+Moviebox/Info.plist
+*.xcresult/
+.DS_Store
