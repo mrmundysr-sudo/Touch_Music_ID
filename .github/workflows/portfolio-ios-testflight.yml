@@ -76,11 +76,11 @@ jobs:
           if [ -f tools/patch_ios.py ]; then "$RUNNER_TEMP/venv/bin/python" tools/patch_ios.py; fi
 
       - name: Install Rust for Moviebox native engine
-        if: ${{ inputs.source_repository == 'mrmundysr-sudo/Touch_Moviebox' }}
+        if: ${{ inputs.ios_scheme == 'Moviebox' }}
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build Moviebox iPhone provider engine
-        if: ${{ inputs.source_repository == 'mrmundysr-sudo/Touch_Moviebox' }}
+        if: ${{ inputs.ios_scheme == 'Moviebox' }}
         working-directory: app-source
         run: bash ios/build-native.sh device
 
