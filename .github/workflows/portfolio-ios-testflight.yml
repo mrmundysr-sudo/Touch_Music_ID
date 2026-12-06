@@ -39,6 +39,11 @@ on:
         required: false
         type: string
         default: "1"
+      native_engine:
+        description: "Optional native toolchain: godot-arasan = Godot iOS export with the cached Arasan engine (Touch Chess). Requires ios_project and ios_scheme."
+        required: false
+        type: string
+        default: ""
 permissions:
   contents: read
 concurrency:
@@ -74,6 +79,72 @@ jobs:
           "$RUNNER_TEMP/venv/bin/pip" install pillow
           npx cap sync ios
           if [ -f tools/patch_ios.py ]; then "$RUNNER_TEMP/venv/bin/python" tools/patch_ios.py; fi
+
+      # ---- Godot + native Arasan engine (Touch Chess). The app repo owns the export logic (native/ios_testflight_prepare.sh);
+      # the launcher owns tooling, the compiled-engine cache and, as for every app, signing and upload.
+      - name: Install Godot, export templates and SCons
+        if: ${{ inputs.native_engine == 'godot-arasan' }}
+        env:
+          GODOT_VERSION: 4.7.2-stable
+        run: |
+          brew install scons
+          curl -fsSL -o godot.zip "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_macos.universal.zip"
+          unzip -q godot.zip
+          sudo ln -sf "$PWD/Godot.app/Contents/MacOS/Godot" /usr/local/bin/godot
+          curl -fsSL -o tpz.zip "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_export_templates.tpz"
+          mkdir -p "$HOME/Library/Application Support/Godot/export_templates/4.7.2.stable"
+          unzip -q tpz.zip -d tpz && cp -r tpz/templates/* "$HOME/Library/Application Support/Godot/export_templates/4.7.2.stable/"
+          godot --version
+
+      - name: Fetch native engine sources
+        if: ${{ inputs.native_engine == 'godot-arasan' }}
+        working-directory: app-source
+        run: native/fetch_sources.sh
+
+      - name: Record toolchain version (part of the engine cache key)
+        id: godot_tc
+        if: ${{ inputs.native_engine == 'godot-arasan' }}
+        run: echo "v=$(xcodebuild -version | tr -s ' \n' '__')" >> "$GITHUB_OUTPUT"
+
+      # The key is computed once, before building (a hash taken after the build would include build outputs and never match).
+      - name: Compute engine cache key
+        id: godot_key
+        if: ${{ inputs.native_engine == 'godot-arasan' }}
+        run: echo "k=ios-arasan-${{ steps.godot_tc.outputs.v }}-${{ hashFiles('app-source/native/arasan_gdext/SConstruct', 'app-source/native/arasan_gdext/src/**', 'app-source/native/build_ios.sh', 'app-source/native/fetch_sources.sh', 'app-source/native/arasan_embed.patch', 'app-source/native/ARASAN_VERSION') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore compiled iOS engine
+        id: godot_engine_cache
+        if: ${{ inputs.native_engine == 'godot-arasan' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            app-source/bin/libarasan.ios.template_debug.xcframework
+            app-source/bin/libarasan.ios.template_release.xcframework
+          key: ${{ steps.godot_key.outputs.k }}
+
+      - name: Build Arasan GDExtension (iOS xcframeworks)
+        id: godot_engine_build
+        if: ${{ inputs.native_engine == 'godot-arasan' && steps.godot_engine_cache.outputs.cache-hit != 'true' }}
+        working-directory: app-source
+        run: native/build_ios.sh
+
+      - name: Save compiled engine to the cache
+        if: ${{ always() && inputs.native_engine == 'godot-arasan' && steps.godot_engine_build.outcome == 'success' && steps.godot_engine_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            app-source/bin/libarasan.ios.template_debug.xcframework
+            app-source/bin/libarasan.ios.template_release.xcframework
+          key: ${{ steps.godot_key.outputs.k }}
+
+      - name: Test and export the signed-release Xcode project (Godot)
+        if: ${{ inputs.native_engine == 'godot-arasan' }}
+        working-directory: app-source
+        env:
+          IOS_BUNDLE_ID: ${{ inputs.bundle_id }}
+          APP_VERSION: ${{ inputs.marketing_version }}
+          APP_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: bash native/ios_testflight_prepare.sh
 
       - name: Install Rust for Moviebox native engine
         if: ${{ inputs.ios_scheme == 'Moviebox' }}
