@@ -45,7 +45,7 @@ on:
         type: string
         default: ""
       beta_request:
-        description: "Optional beta-only JSON: appId, groupFingerprint (SHA-256 of group name), and mode (status or distribute). No rebuild."
+        description: "Optional beta-only JSON: appId, groupFingerprint (SHA-256 of lowercase trimmed group name), and mode (status or distribute). No rebuild."
         required: false
         type: string
         default: ""
@@ -317,7 +317,7 @@ jobs:
             assert(b.attributes?.processingState==="VALID"&&!b.attributes?.expired,"Build is not processed or active");
             const groups=await api(url("/v1/apps/"+q.appId+"/betaGroups",{"fields[betaGroups]":"name,isInternalGroup",limit:"200"}));
             assert(!groups.links?.next,"Ambiguous group paging");
-            const g=one(groups.data.filter(x=>x.attributes?.isInternalGroup===false&&createHash("sha256").update(x.attributes.name).digest("hex")===q.groupFingerprint),"External group");
+            const g=one(groups.data.filter(x=>x.attributes?.isInternalGroup===false&&createHash("sha256").update(x.attributes.name.trim().toLowerCase()).digest("hex")===q.groupFingerprint),"External group");
             const groupPath="/v1/betaGroups/"+encodeURIComponent(g.id);
             const buildPath="/v1/builds/"+encodeURIComponent(b.id);
             const testerList=await api(url(groupPath+"/relationships/betaTesters",{limit:"1"}));
