@@ -44,15 +44,21 @@ on:
         required: false
         type: string
         default: ""
+      beta_request:
+        description: "Optional beta-only JSON: appId, groupFingerprint (SHA-256 of group name), and mode (status or distribute). No rebuild."
+        required: false
+        type: string
+        default: ""
 permissions:
   contents: read
 concurrency:
-  group: portfolio-ios-${{ inputs.bundle_id }}
+  group: portfolio-ios-${{ inputs.bundle_id }}${{ inputs.beta_request != '' && '-beta' || '' }}
   cancel-in-progress: true
 env:
   TEAM_ID: 2M956232BT
 jobs:
   build-and-upload:
+    if: ${{ inputs.beta_request == '' }}
     runs-on: macos-latest
     timeout-minutes: 75
     steps:
@@ -255,3 +261,88 @@ jobs:
 
       - name: Report
         run: echo "Processed ${{ inputs.app_name }} version ${{ inputs.marketing_version }} build ${{ inputs.build_number }}"
+
+  manage-external-beta:
+    if: ${{ inputs.beta_request != '' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions: {}
+    steps:
+      - name: Verify and manage the requested external TestFlight build
+        env:
+          ASC_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ASC_ISSUER: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          ASC_PEM: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY }}
+          BETA_REQUEST: ${{ inputs.beta_request }}
+          BUNDLE: ${{ inputs.bundle_id }}
+          BUILD: ${{ inputs.build_number }}
+          MARKETING: ${{ inputs.marketing_version }}
+        run: |
+          node <<'ASC_JS'
+          const {createHash, sign} = require("node:crypto");
+          const assert = require("node:assert/strict");
+          const base = "https://api.appstoreconnect.apple.com";
+          const q = JSON.parse(process.env.BETA_REQUEST);
+          assert(/^[0-9]{5,20}$/.test(q.appId));
+          assert(/^[a-f0-9]{64}$/.test(q.groupFingerprint));
+          assert(["status","distribute"].includes(q.mode));
+          assert(/^[a-zA-Z0-9.-]{3,150}$/.test(process.env.BUNDLE));
+          assert(/^[0-9.]{1,24}$/.test(process.env.MARKETING));
+          assert(/^[0-9.]{1,24}$/.test(process.env.BUILD));
+          for (const key of ["ASC_KEY","ASC_ISSUER","ASC_PEM"]) assert(process.env[key], "Existing ASC credential not configured");
+          const enc = x => Buffer.from(JSON.stringify(x)).toString("base64url");
+          const now = Math.floor(Date.now()/1000);
+          const data = enc({alg:"ES256",kid:process.env.ASC_KEY,typ:"JWT"})+"."+enc({iss:process.env.ASC_ISSUER,iat:now,exp:now+600,aud:"appstoreconnect-v1"});
+          const token = data+"."+sign("SHA256",Buffer.from(data),{key:process.env.ASC_PEM.replace(/\\n/g,"\n"),dsaEncoding:"ieee-p1363"}).toString("base64url");
+          const url = (p, params={}) => p+"?"+new URLSearchParams(params);
+          async function api(path, body) {
+            assert(/^\/v1\//.test(path));
+            const response = await fetch(base+path,{redirect:"error",method:body?"POST":"GET",headers:{Authorization:"Bearer "+token, ...(body?{"Content-Type":"application/json"}:{})},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(15000)});
+            const responseBody = response.status===204?{}:await response.json().catch(()=>({}));
+            if(!response.ok){
+              const code=String(responseBody.errors?.[0]?.code || "");
+              const type = /^[A-Z0-9_.-]{1,80}$/.test(code)?code:"UNAVAILABLE";
+              throw Error((body?"POST ":"GET ")+path.split("?")[0].replace(/[0-9a-f-]{20,}/gi,"[id]")+" returned "+response.status+" ("+type+")");
+            }
+            return responseBody;
+          }
+          const one=(xs,label)=>{assert(Array.isArray(xs)&&xs.length===1,label+" did not match exactly once");return xs[0];};
+          const stateText=(s)=>{assert(/^[A-Z0-9_]{1,64}$/.test(s||""),"Unknown beta status");return s;};
+          async function main(){
+            const app=(await api(url("/v1/apps/"+q.appId,{"fields[apps]":"bundleId"}))).data;
+            assert(app?.attributes?.bundleId===process.env.BUNDLE,"App bundle mismatch");
+            const builds=await api(url("/v1/builds",{"filter[app]":q.appId,"filter[version]":process.env.BUILD,include:"preReleaseVersion",limit:"20"}));
+            assert(!builds.links?.next,"Ambiguous build paging");
+            const b=one(builds.data.filter(x=>builds.included?.some(v=>v.type==="preReleaseVersions"&&v.id===x.relationships?.preReleaseVersion?.data?.id&&v.attributes?.version===process.env.MARKETING&&v.attributes?.platform==="IOS")),"iOS build");
+            assert(b.attributes?.processingState==="VALID"&&!b.attributes?.expired,"Build is not processed or active");
+            const groups=await api(url("/v1/apps/"+q.appId+"/betaGroups",{"fields[betaGroups]":"name,isInternalGroup",limit:"200"}));
+            assert(!groups.links?.next,"Ambiguous group paging");
+            const g=one(groups.data.filter(x=>x.attributes?.isInternalGroup===false&&createHash("sha256").update(x.attributes.name).digest("hex")===q.groupFingerprint),"External group");
+            const groupPath="/v1/betaGroups/"+encodeURIComponent(g.id);
+            const buildPath="/v1/builds/"+encodeURIComponent(b.id);
+            const testerList=await api(url(groupPath+"/relationships/betaTesters",{limit:"1"}));
+            assert(testerList.data?.length,"Verified group has no assigned testers");
+            const isAssigned=async()=>{
+              const assoc=await api(url(groupPath+"/builds",{"fields[builds]":"version",limit:"200"}));
+              assert(!assoc.links?.next,"Ambiguous build group paging");
+              return assoc.data.some(x=>x.id===b.id);
+            };
+            const betaState=async()=>stateText((await api(buildPath+"/buildBetaDetail")).data?.attributes?.externalBuildState);
+            let status=await betaState();
+            let assigned=await isAssigned();
+            console.log("External group matched; existing testers present. Build "+process.env.BUILD+" initial state: "+status+"; assigned: "+assigned);
+            if (q.mode==="distribute"&&!["MISSING_EXPORT_COMPLIANCE","BETA_REJECTED","EXPIRED","PROCESSING_EXCEPTION"].includes(status)) {
+              if(!assigned) {
+                await api(groupPath+"/relationships/builds",{data:[{type:"builds",id:b.id}]});
+                assigned=await isAssigned(); status=await betaState();
+              }
+              if(assigned&&status==="READY_FOR_BETA_SUBMISSION"){
+                await api("/v1/betaAppReviewSubmissions",{data:{type:"betaAppReviewSubmissions",relationships:{build:{data:{type:"builds",id:b.id}}}}});
+                console.log("Submitted exact build for TestFlight beta review.");
+                status=await betaState();
+              }
+            }
+            console.log("TestFlight external state: "+status+"; assigned: "+assigned);
+          }
+          main().catch(e=>{ console.error("Beta operation stopped: "+(e.code==="ERR_ASSERTION"?e.message:(/^([A-Z]+ \/v1\/|[A-Z][A-Z_]+$)/.test(e.message)?e.message:"Request or credential setup failed"))); process.exitCode=1; });
+          ASC_JS
