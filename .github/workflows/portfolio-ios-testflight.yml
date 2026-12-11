@@ -58,7 +58,7 @@ env:
   TEAM_ID: 2M956232BT
 jobs:
   build-and-upload:
-    if: ${{ inputs.beta_request == '' }}
+    if: ${{ inputs.beta_request == '' && inputs.native_engine != 'godot-stock' }}
     runs-on: macos-latest
     timeout-minutes: 75
     steps:
@@ -346,3 +346,152 @@ jobs:
           }
           main().catch(e=>{ console.error("Beta operation stopped: "+(e.code==="ERR_ASSERTION"?e.message:(/^([A-Z]+ \/v1\/|[A-Z][A-Z_]+$)/.test(e.message)?e.message:"Request or credential setup failed"))); process.exitCode=1; });
           ASC_JS
+
+  touch-one-godot:
+    if: ${{ github.ref == 'refs/heads/main' && inputs.beta_request == '' && inputs.native_engine == 'godot-stock' && inputs.source_repository == 'mrmundysr-sudo/Touch-One' && inputs.bundle_id == 'com.touchone.game' }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    environment: touch-one-testflight
+    permissions:
+      contents: read
+    env:
+      EXPECTED_SHA: ${{ inputs.source_ref }}
+      VERSION: ${{ inputs.marketing_version }}
+      BUILD: ${{ inputs.build_number }}
+    steps:
+      - name: Validate exact Touch One inputs
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$BUILD" =~ ^[1-9][0-9]{0,11}$ ]]
+
+      - name: Check out only the private Touch One repository
+        uses: actions/checkout@v4
+        with:
+          repository: mrmundysr-sudo/Touch-One
+          ref: ${{ inputs.source_ref }}
+          path: app-source
+          ssh-key: ${{ secrets.TOUCH_ONE_READ_ONLY_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Cache Godot and its iOS export template
+        uses: actions/cache@v4
+        id: stock-godot
+        with:
+          path: |
+            ${{ runner.temp }}/touch-one-godot
+            ~/Library/Application Support/Godot/export_templates/4.7.2.stable
+          key: portfolio-stock-godot-4.7.2-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install pinned Godot and matching stock iOS template
+        if: steps.stock-godot.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base=https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable
+          curl -fsSL --retry 3 -o godot.zip "$base/Godot_v4.7.2-stable_macos.universal.zip"
+          curl -fsSL --retry 3 -o templates.tpz "$base/Godot_v4.7.2-stable_export_templates.tpz"
+          mkdir -p touch-one-godot "$HOME/Library/Application Support/Godot/export_templates/4.7.2.stable"
+          unzip -q godot.zip -d touch-one-godot
+          unzip -j -q templates.tpz templates/ios.zip templates/version.txt -d "$HOME/Library/Application Support/Godot/export_templates/4.7.2.stable"
+
+      - name: Build and verify the unsigned arm64 archive
+        working-directory: app-source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          export GODOT="$RUNNER_TEMP/touch-one-godot/Godot.app/Contents/MacOS/Godot" APP_VERSION="$VERSION" APP_BUILD="$BUILD"
+          "$GODOT" --version | grep -F '4.7.2.stable'
+          sed -i '' "s/const COMMIT := \"dev\"/const COMMIT := \"${EXPECTED_SHA:0:7}\"/" godot/scripts/build_info.gd
+          # No private source filenames or build logs are published as artifacts.
+          if ! godot/tools/ios_prepare.sh >"$RUNNER_TEMP/touch-one-export.log" 2>&1; then
+            echo "::error::Touch One Godot export or shared tests failed."; exit 1
+          fi
+          if ! xcodebuild archive -project godot/build/ios/TouchOne.xcodeproj -scheme TouchOne \
+              -configuration Release -destination 'generic/platform=iOS' \
+              -archivePath "$RUNNER_TEMP/TouchOne.xcarchive" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+              DEVELOPMENT_TEAM="$TEAM_ID" MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD" \
+              TARGETED_DEVICE_FAMILY=1 >"$RUNNER_TEMP/touch-one-xcode.log" 2>&1; then
+            echo "::error::Touch One Xcode archive failed."; exit 1
+          fi
+          app="$RUNNER_TEMP/TouchOne.xcarchive/Products/Applications/TouchOne.app"
+          read_plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Info.plist"; }
+          test "$(read_plist CFBundleIdentifier)" = com.touchone.game
+          test "$(read_plist CFBundleShortVersionString)" = "$VERSION"
+          test "$(read_plist CFBundleVersion)" = "$BUILD"
+          lipo -archs "$app/$(read_plist CFBundleExecutable)" | grep -qw arm64
+          test -s "$app/TouchOne.pck"
+
+      - name: Sign and export using existing Apple provisioning
+        env:
+          SIGNING_PEM: ${{ secrets.APPLE_SIGNING_PRIVATE_KEY }}
+          SIGNING_KID: ${{ secrets.APPLE_SIGNING_KEY_ID }}
+          SIGNING_ISSUER: ${{ secrets.APPLE_SIGNING_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$SIGNING_PEM" && test -n "$SIGNING_KID" && test -n "$SIGNING_ISSUER"
+          keydir="$(mktemp -d "$RUNNER_TEMP/apple-signing.XXXXXX")"
+          trap 'rm -rf "$keydir"' EXIT
+          key="$keydir/AuthKey_$SIGNING_KID.p8"
+          printf '%s' "$SIGNING_PEM" > "$key"
+          cat > "$keydir/export.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>method</key><string>app-store-connect</string>
+          <key>signingStyle</key><string>automatic</string>
+          <key>teamID</key><string>$TEAM_ID</string>
+          <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/TouchOne.xcarchive" \
+            -exportPath "$RUNNER_TEMP/signed" -exportOptionsPlist "$keydir/export.plist" \
+            -allowProvisioningUpdates -authenticationKeyPath "$key" \
+            -authenticationKeyID "$SIGNING_KID" -authenticationKeyIssuerID "$SIGNING_ISSUER"
+          ipa="$(find "$RUNNER_TEMP/signed" -maxdepth 1 -type f -name '*.ipa' -print -quit)"
+          test -s "$ipa"
+          echo "TOUCH_ONE_IPA=$ipa" >> "$GITHUB_ENV"
+
+      - name: Upload to the existing Touch One TestFlight listing
+        uses: apple-actions/upload-testflight-build@v5
+        with:
+          app-path: ${{ env.TOUCH_ONE_IPA }}
+          issuer-id: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          api-key-id: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          api-private-key: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY }}
+          wait-for-processing: "true"
+
+      - name: Verify TestFlight processing and internal eligibility
+        env:
+          ASC_KID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ASC_ISSUER: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          ASC_PEM: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY }}
+        run: |
+          node <<'JS'
+          const assert = require('node:assert/strict');
+          const { sign } = require('node:crypto');
+          const enc = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
+          const now = Math.floor(Date.now()/1000);
+          const msg = enc({alg:'ES256',kid:process.env.ASC_KID,typ:'JWT'})+'.'+enc({iss:process.env.ASC_ISSUER,iat:now,exp:now+540,aud:'appstoreconnect-v1'});
+          const token = msg+'.'+sign('SHA256',Buffer.from(msg),{key:process.env.ASC_PEM.replace(/\\n/g,'\n'),dsaEncoding:'ieee-p1363'}).toString('base64url');
+          async function get(path, query={}) {
+            const r = await fetch('https://api.appstoreconnect.apple.com'+path+'?'+new URLSearchParams(query), {
+              headers:{Authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(15000)
+            });
+            assert(r.ok,'App Store Connect read failed, HTTP '+r.status);
+            return (await r.json()).data;
+          }
+          (async () => {
+            const apps = await get('/v1/apps',{'filter[bundleId]':'com.touchone.game'});
+            assert.equal(apps.length,1,'Existing Touch One App Store listing did not match once');
+            const builds = await get('/v1/builds',{'filter[app]':apps[0].id,'filter[version]':process.env.BUILD});
+            assert.equal(builds.length,1,'The uploaded build is not visible yet');
+            const build=builds[0];
+            const beta = await get('/v1/builds/'+build.id+'/buildBetaDetail');
+            const state = beta.attributes.internalBuildState;
+            assert(/^[A-Z_]+$/.test(state));
+            console.log('Touch One exact build processing='+build.attributes.processingState+'; internal='+state);
+          })().catch(e=>{console.error(e.message);process.exitCode=1});
+          JS
